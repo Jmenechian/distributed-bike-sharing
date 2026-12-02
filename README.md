@@ -118,7 +118,14 @@ sequenceDiagram
 
 ### Payment cluster: Bully election and two-phase commit
 
-Each processor sends heartbeats over UDP. When replicas stop hearing from the leader for 15 seconds, they run a Bully election and the highest live id wins. The new leader announces itself with a `Coordinador` message and then resolves any 2PC transaction the old leader left prepared, by asking the other nodes whether they saw a commit.
+Each processor sends heartbeats over UDP. When replicas stop hearing from the leader for 15 seconds, they run a Bully election and the highest live id wins. The new leader announces itself with a `Coordinador` message, merges the payment ledgers of every live node, and then resolves any 2PC transaction the old leader left prepared by asking the others whether they saw a commit.
+
+A few rules keep the cluster from ending up with two leaders or diverging ledgers:
+
+- A node that starts or comes back from a crash always runs an election instead of trusting the role in its config file.
+- A `Coordinador` from a lower id is never accepted: the higher node answers with its own election, as Bully requires.
+- A replica only votes to commit a payment proposed by the leader it currently follows, so a stale leader can't push payments through.
+- When a replica comes back, the leader exchanges ledgers with it, so it catches up on payments committed while it was down. Every node stores the leader's exact record of each payment.
 
 ```mermaid
 sequenceDiagram
@@ -144,7 +151,7 @@ Every payment carries a `payment_request_id`, so a station can safely retry the 
 
 ```bash
 cd tp
-cargo test                          # 147 unit and integration tests
+cargo test                          # 153 unit and integration tests
 cargo clippy --all-targets -- -D warnings
 ```
 
@@ -155,6 +162,26 @@ There are also black-box end-to-end scripts that start the real binaries, drive 
 | `scripts/test_eleccion_simple.sh` | The leader dies and the highest id takes over | ~40 s |
 | `scripts/test_eleccion_cascada.sh` | Leaders die one after another and the election cascades | ~1 min |
 | `scripts/test_robos_e2e.sh` | Theft detection, deposit capture and refund, cross-station returns, offline queueing | ~6 min |
+
+| `scripts/test_eleccion_reingreso.sh` | A dead leader comes back and takes over again; a node whose config says "leader" comes back and doesn't claim it | ~1 min |
+
+### Chaos test
+
+`scripts/chaos.py` runs the whole cluster under load while it breaks things, then checks that the system ended in a consistent state:
+
+```bash
+python3 scripts/chaos.py --seed 7 --duration 120
+```
+
+Six clients keep renting at one station and returning at another. Meanwhile a nemesis kills the payment leader, kills random processors and stations, and takes stations offline, restarting them seconds later. At the end everything is healed and the script checks that:
+
+1. no bike is in two places at once,
+2. no bike is lost (each seeded bike is in a slot or with a client),
+3. every processor has the same payment ledger,
+4. no payment request was recorded twice,
+5. no 2PC transaction is left prepared or in flight.
+
+Runs are reproducible with `--seed`. This test is what found the bugs in the payment cluster described above: before the fixes, replicas recorded different ids for the same payment and a replica that had been down never caught up on what it missed.
 
 The scripts bind fixed ports, so run them one at a time. CI runs all of the above on every push and pull request.
 

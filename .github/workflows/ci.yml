@@ -34,7 +34,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        script: [test_eleccion_simple, test_eleccion_cascada, test_robos_e2e]
+        script: [test_eleccion_simple, test_eleccion_cascada, test_eleccion_reingreso, test_robos_e2e]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -44,3 +44,16 @@ jobs:
       - run: cargo build
       - run: cp .env.example .env
       - run: bash scripts/${{ matrix.script }}.sh
+
+  chaos:
+    name: Chaos test
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tp
+      - run: cargo build
+      - run: python3 scripts/chaos.py --seed ${{ github.run_number }} --duration 120
