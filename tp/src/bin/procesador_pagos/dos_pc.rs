@@ -106,6 +106,14 @@ impl ProcesadorPagos {
                     }
                 }
             };
+            // Una Sede que reintenta (por timeout) puede mandar el mismo pedido mientras
+            // la primera ronda sigue en curso: no se abre una segunda ronda.
+            if transacciones.iter().any(|t| t.payment_request_id == payment_request_id) {
+                return MsgProcesadorPagosASede::PagoRechazado {
+                    payment_request_id,
+                    motivo: "el pago ya esta en curso, reintentar".into(),
+                };
+            }
             transacciones.push(TransaccionPago2PC::nueva(payment_request_id.clone(), pago_provisorio, participantes.clone()));
         }
 
@@ -117,9 +125,10 @@ impl ProcesadorPagos {
         self.broadcast_de_decision(&replicas, &payment_request_id, estado_final, &pago).await;
 
         let respuesta = if estado_final == EstadoTransaccionPago::Commit {
-            if let Ok(mut pagos) = self.pagos_procesados.lock() {
-                pagos.push(pago);
-            }
+            if let Ok(mut pagos) = self.pagos_procesados.lock()
+                && !pagos.iter().any(|p| p.payment_request_id == payment_request_id) {
+                    pagos.push(pago);
+                }
             respuesta_commit
         } else {
             MsgProcesadorPagosASede::PagoRechazado {
@@ -803,6 +812,30 @@ mod tests {
         });
         assert!(matches!(resp2, Some(MsgProcesadorAProcesador::AckDecisionPago { .. })));
         assert_eq!(nodo.pagos_procesados.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn lider_2pc_no_abre_otra_ronda_para_un_pedido_en_curso() {
+        // Una replica que no responde hace que la ronda tarde; mientras tanto la Sede reintenta.
+        let lider = nodo_2pc_de_prueba_en_addr_canonica(190, RolActual::Lider, vec![191, 192], None).await;
+        let _r1 = nodo_2pc_de_prueba_en_addr_canonica(191, RolActual::Replica { lider_id: 190 }, vec![], None).await;
+        // La 192 acepta la conexion pero nunca contesta: la ronda espera su timeout.
+        let _colgada = tokio::net::TcpListener::bind(addr_2pc_de_id(192, ip())).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let msg = cobrar_msg("pr-2pc-reintento", 100.0);
+        let (a, b) = tokio::join!(lider.procesar_pago(msg.clone()), async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            lider.procesar_pago(msg.clone()).await
+        });
+
+        assert!(
+            matches!(&b, MsgProcesadorPagosASede::PagoRechazado { motivo, .. } if motivo.contains("en curso")),
+            "el reintento concurrente no debe abrir otra ronda: {b:?}"
+        );
+        let _ = a;
+        let pagos = lider.pagos_procesados.lock().unwrap();
+        assert!(pagos.iter().filter(|p| p.payment_request_id == "pr-2pc-reintento").count() <= 1);
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -181,7 +181,7 @@ Six clients keep renting at one station and returning at another. Meanwhile a ne
 4. no payment request was recorded twice,
 5. no 2PC transaction is left prepared or in flight.
 
-Runs are reproducible with `--seed`. This test is what found the bugs in the payment cluster described above: before the fixes, replicas recorded different ids for the same payment and a replica that had been down never caught up on what it missed.
+Pass `--seed` to replay the same sequence of faults. This test is what found the bugs fixed in the payment cluster: replicas recorded different ids for the same payment, a replica that had been down never caught up on what it missed, and a station retrying a slow payment made the leader record it twice.
 
 The scripts bind fixed ports, so run them one at a time. CI runs all of the above on every push and pull request.
 
