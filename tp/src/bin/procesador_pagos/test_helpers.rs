@@ -36,10 +36,16 @@ pub(crate) fn tiempos_test() -> Tiempos {
 }
 
 pub(crate) async fn nodo_de_prueba(id: u32, cantidad: u32, rol: RolActual) -> Arc<ProcesadorPagos> {
+    let peers: Vec<u32> = (1..=cantidad).collect();
+    nodo_de_prueba_con_peers(id, &peers, rol).await
+}
+
+/// Como `nodo_de_prueba`, pero con un rango de ids arbitrario (`id` se excluye de `ids`).
+pub(crate) async fn nodo_de_prueba_con_peers(id: u32, ids: &[u32], rol: RolActual) -> Arc<ProcesadorPagos> {
     let socket = UdpSocket::bind(addr(id)).await.expect("bind UDP de prueba");
     let public_listener = TcpListener::bind((ip(), 0)).await.expect("bind TCP de prueba");
     let bus_2pc = TcpListener::bind((ip(), 0)).await.expect("bind TCP 2PC de prueba");
-    let peers = (1..=cantidad).filter(|j| *j != id).map(addr).collect();
+    let peers = ids.iter().copied().filter(|j| *j != id).map(addr).collect();
     Arc::new(ProcesadorPagos {
         procesador_id: id,
         ip: ip(),

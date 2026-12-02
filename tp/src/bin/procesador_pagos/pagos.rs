@@ -115,16 +115,19 @@ impl ProcesadorPagos {
         respuesta
     }
 
-    pub(crate) fn persistir_commit_replica(&self, payment_request_id: &str) {
+    /// Registra un pago commiteado. Si el lider mando el pago que registro, se guarda
+    /// ese (mismo `pago_id` en todo el cluster); si no, se reconstruye de lo preparado.
+    pub(crate) fn persistir_commit_replica(&self, payment_request_id: &str, del_lider: Option<PagoProcesado>) {
         let pendiente = match self.preparados_replica.lock() {
             Ok(mut preparados) => preparados.remove(payment_request_id),
             Err(_) => None,
         };
         if let Ok(mut pagos) = self.pagos_procesados.lock()
             && !pagos.iter().any(|p| p.payment_request_id == payment_request_id) {
-                let pago = match &pendiente {
-                    Some(operacion) => self.decidir_operacion(operacion).0,
-                    None => PagoProcesado {
+                let pago = match (del_lider, &pendiente) {
+                    (Some(pago), _) => pago,
+                    (None, Some(operacion)) => self.decidir_operacion(operacion).0,
+                    (None, None) => PagoProcesado {
                         payment_request_id: payment_request_id.to_string(),
                         pago_id: Uuid::new_v4().to_string(),
                         alquiler_id: None,

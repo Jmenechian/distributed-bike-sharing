@@ -65,6 +65,37 @@ assert_log() {
     fi
 }
 
+# marcar <id>: recuerda hasta donde llega el log del nodo, para assert_log_desde.
+declare -A MARCAS
+marcar() {
+    MARCAS[$1]=$(wc -l < "$ROOT/logs/procesador$1.log" 2>/dev/null || echo 0)
+}
+
+# assert_log_desde <id> <patron_regex> <descripcion>: como assert_log, pero solo
+# mira lo que el nodo escribio despues del ultimo marcar.
+assert_log_desde() {
+    local archivo="$ROOT/logs/procesador$1.log"
+    if tail -n +"$(( ${MARCAS[$1]:-0} + 1 ))" "$archivo" | grep -qE "$2"; then
+        echo "  PASS: $3"
+    else
+        echo "  FAIL: $3"
+        echo "        (no aparece /$2/ en el log del nodo $1 despues de la marca: $archivo)"
+        FALLOS=$((FALLOS + 1))
+    fi
+}
+
+# assert_no_log <id> <patron_regex> <descripcion>
+assert_no_log() {
+    local archivo="$ROOT/logs/procesador$1.log"
+    if grep -qE "$2" "$archivo"; then
+        echo "  FAIL: $3"
+        echo "        (aparece /$2/ en el log del nodo $1 y no debia: $archivo)"
+        FALLOS=$((FALLOS + 1))
+    else
+        echo "  PASS: $3"
+    fi
+}
+
 resumen() {
     echo
     if [[ "$FALLOS" -eq 0 ]]; then
