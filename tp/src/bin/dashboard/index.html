@@ -159,6 +159,7 @@ function renderProcs(procs) {
   const counts = new Set(live.map((p) => p.pagos));
   const sync = $("sync");
   if (live.length === 0) { sync.textContent = "No processor reachable."; sync.className = "sync bad"; }
+  else if (!live.some((p) => p.rol === "Lider")) { sync.textContent = "No leader right now. Payments wait until the replicas notice and elect one."; sync.className = "sync bad"; }
   else if (counts.size === 1) { sync.textContent = `Ledgers in sync on ${live.length} live node${live.length > 1 ? "s" : ""} (${[...counts][0]} payments each).`; sync.className = "sync"; }
   else { sync.textContent = `Ledgers differ between live nodes (${live.map((p) => `${p.procesador_id}: ${p.pagos}`).join(", ")}). Replicas catch up when they rejoin.`; sync.className = "sync bad"; }
 
@@ -183,7 +184,7 @@ function renderStations(sedes) {
     const reserved = s.slots.filter((x) => x.estado === "Reservado").length;
     const open = s.alquileres_activos.filter((a) => a.estado !== "Cerrado");
     const rentals = open.length === 0 ? `<li class="muted">No open rentals</li>` : open.slice(0, 6).map((a) =>
-      `<li><span>bike ${esc(a.bici_id)} · client ${esc(a.cliente_id)}</span><span class="${a.estado === "RoboConfirmado" ? "theft" : "muted"}">${a.estado === "RoboConfirmado" ? "stolen" : a.estado === "RoboRevertido" ? "theft reverted" : "riding"}</span></li>`).join("")
+      `<li><span>bike ${esc(a.bici_id)} · client ${esc(a.cliente_id)}</span><span class="${a.estado === "RoboConfirmado" ? "theft" : "muted"}">${a.estado === "RoboConfirmado" ? "stolen" : a.estado === "RoboRevertido" ? "theft reverted" : "open"}</span></li>`).join("")
       + (open.length > 6 ? `<li class="muted">+${open.length - 6} more</li>` : "");
     const peers = s.sedes_conocidas.map((p) => `${p.sede_id}${p.conectada ? "" : " (down)"}`).join(", ") || "none yet";
     return `<div class="card">
