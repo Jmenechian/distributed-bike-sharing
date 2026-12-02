@@ -90,9 +90,9 @@ step "2. Ride to station 2 and return the bike there"
 send client "mover 80.6090 100.3920"
 send client "conectar_sede 2"
 send client "devolver_bici" 3
-echo "  station 2 validated the rental token and told station 1:"
-show_log "${OUT[station2]}" "tengo su bici|devoluci"
-show_log "$ROOT/logs/sede1.log" "reintegrado|Devoluci.n .* confirmada"
+echo "  station 2 validated the rental token on its own, then told station 1:"
+show_log "$ROOT/logs/sede2.log" "notificar devolucion"
+show_log "$ROOT/logs/sede1.log" "notificaci.{1,2}n de devoluci"
 
 step "3. Kill the payment leader (node 1)"
 stop proc1
