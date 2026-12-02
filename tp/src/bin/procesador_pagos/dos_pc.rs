@@ -3,10 +3,11 @@ use std::sync::Arc;
 use matenmutex::log;
 use matenmutex::messages::procesador_procesador_pagos::MsgProcesadorAProcesador;
 use matenmutex::messages::sede_procesador::{MsgProcesadorPagosASede, MsgSedeAProcesadorPagos};
-use matenmutex::types::{EstadoTransaccionPago, TransaccionPago2PC, Voto2PC};
+use matenmutex::types::{EstadoTransaccionPago, PagoProcesado, TransaccionPago2PC, Voto2PC};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader as TokioBufReader};
 use tokio::net::TcpStream;
 
+use super::bully::RolActual;
 use super::pagos::monto_de;
 use crate::{id_de_addr, ProcesadorPagos, PUERTO_BASE_2PC};
 
@@ -111,15 +112,15 @@ impl ProcesadorPagos {
         self.enviar_preparar_pago_a_replicas(&replicas, &msg, &payment_request_id).await;
 
         let estado_final = self.obtener_estado_final(&payment_request_id);
+        let (pago, respuesta_commit) = self.decidir_operacion(&msg);
 
-        self.broadcast_de_decision(&replicas, &payment_request_id, estado_final).await;
+        self.broadcast_de_decision(&replicas, &payment_request_id, estado_final, &pago).await;
 
         let respuesta = if estado_final == EstadoTransaccionPago::Commit {
-            let (pago, respuesta) = self.decidir_operacion(&msg);
             if let Ok(mut pagos) = self.pagos_procesados.lock() {
                 pagos.push(pago);
             }
-            respuesta
+            respuesta_commit
         } else {
             MsgProcesadorPagosASede::PagoRechazado {
                 payment_request_id: payment_request_id.clone(),
@@ -135,9 +136,12 @@ impl ProcesadorPagos {
         respuesta
     }
 
-    async fn broadcast_de_decision(self: &Arc<Self>, replicas: &[SocketAddr], payment_request_id: &str, estado_final: EstadoTransaccionPago) {
+    async fn broadcast_de_decision(self: &Arc<Self>, replicas: &[SocketAddr], payment_request_id: &str, estado_final: EstadoTransaccionPago, pago: &PagoProcesado) {
         let decision = match estado_final {
-            EstadoTransaccionPago::Commit => MsgProcesadorAProcesador::CommitPago { payment_request_id: payment_request_id.to_string() },
+            EstadoTransaccionPago::Commit => MsgProcesadorAProcesador::CommitPago {
+                payment_request_id: payment_request_id.to_string(),
+                pago: Some(pago.clone()),
+            },
             _ => MsgProcesadorAProcesador::AbortPago { payment_request_id: payment_request_id.to_string() },
         };
         for peer in replicas {
@@ -164,6 +168,7 @@ impl ProcesadorPagos {
             let preparar = MsgProcesadorAProcesador::PrepararPago {
                 payment_request_id: payment_request_id.clone(),
                 pago: msg.clone(),
+                lider_id: self.procesador_id,
             };
             let addr_2pc = addr_2pc_de_id(peer_id, peer.ip());
             let respuesta = self.solicitar_2pc(addr_2pc, &preparar).await;
@@ -249,8 +254,12 @@ impl ProcesadorPagos {
 
     fn manejar_mensaje_procesador_a_procesador(&self, msg: MsgProcesadorAProcesador) -> Option<MsgProcesadorAProcesador> {
         match msg {
-            MsgProcesadorAProcesador::PrepararPago { payment_request_id, pago } => {
-                let voto = if self.monto_excede_limite(monto_de(&pago)) {
+            MsgProcesadorAProcesador::PrepararPago { payment_request_id, pago, lider_id } => {
+                let es_mi_lider = matches!(self.rol(), Some(RolActual::Replica { lider_id: actual }) if actual == lider_id);
+                if !es_mi_lider {
+                    log!("[{}]: 2PC: PrepararPago de {} que no es mi lider, voto abort", self.etiqueta(), lider_id);
+                }
+                let voto = if !es_mi_lider || self.monto_excede_limite(monto_de(&pago)) {
                     Voto2PC::Abort
                 } else {
                     Voto2PC::Commit
@@ -265,8 +274,8 @@ impl ProcesadorPagos {
                     voto,
                 })
             }
-            MsgProcesadorAProcesador::CommitPago { payment_request_id } => {
-                self.persistir_commit_replica(&payment_request_id);
+            MsgProcesadorAProcesador::CommitPago { payment_request_id, pago } => {
+                self.persistir_commit_replica(&payment_request_id, pago);
                 self.persistir();
                 Some(MsgProcesadorAProcesador::AckDecisionPago {
                     payment_request_id,
@@ -290,7 +299,60 @@ impl ProcesadorPagos {
                 };
                 Some(MsgProcesadorAProcesador::RespuestaConsultaPago { payment_request_id, pago })
             }
+            MsgProcesadorAProcesador::SincronizarPagos { pagos } => {
+                let mios = self.historial();
+                self.mergear_pagos(pagos);
+                Some(MsgProcesadorAProcesador::SincronizarPagos { pagos: mios })
+            }
             _ => None,
+        }
+    }
+
+    fn historial(&self) -> Vec<PagoProcesado> {
+        self.pagos_procesados.lock().map(|p| p.clone()).unwrap_or_default()
+    }
+
+    /// Agrega los pagos que no tenia (por `payment_request_id`). Un pago que llega
+    /// ya decidido deja de estar pendiente en `preparados_replica`.
+    pub(crate) fn mergear_pagos(&self, recibidos: Vec<PagoProcesado>) -> usize {
+        let mut nuevos = 0;
+        if let Ok(mut pagos) = self.pagos_procesados.lock() {
+            for pago in recibidos {
+                if !pagos.iter().any(|p| p.payment_request_id == pago.payment_request_id) {
+                    if let Ok(mut preparados) = self.preparados_replica.lock() {
+                        preparados.remove(&pago.payment_request_id);
+                    }
+                    pagos.push(pago);
+                    nuevos += 1;
+                }
+            }
+        }
+        if nuevos > 0 {
+            log!("[{}]: sincronizacion: incorpore {} pagos que me faltaban", self.etiqueta(), nuevos);
+            self.persistir();
+        }
+        nuevos
+    }
+
+    /// Intercambia historiales con un peer (por el bus 2PC) y ambos quedan con la union.
+    /// Cubre a una replica que estuvo caida mientras se commiteaban pagos sin ella.
+    pub(crate) async fn sincronizar_con(self: Arc<Self>, peer: SocketAddr) {
+        self.sincronizar_con_ref(peer).await;
+    }
+
+    async fn sincronizar_con_ref(&self, peer: SocketAddr) {
+        let addr_2pc = addr_2pc_de_id(id_de_addr(&peer), peer.ip());
+        let msg = MsgProcesadorAProcesador::SincronizarPagos { pagos: self.historial() };
+        if let Some(MsgProcesadorAProcesador::SincronizarPagos { pagos }) = self.solicitar_2pc(addr_2pc, &msg).await {
+            self.mergear_pagos(pagos);
+        }
+    }
+
+    /// Un lider nuevo junta lo que sepan todos antes de atender pagos, asi no
+    /// arranca con un historial viejo (y no repite cobros ya hechos).
+    pub(crate) async fn sincronizar_con_todos(&self) {
+        for peer in self.peers_vivos() {
+            self.sincronizar_con_ref(peer).await;
         }
     }
 
@@ -317,7 +379,7 @@ impl ProcesadorPagos {
 
             if hay_commit {
                 self.broadcast_decision_recuperacion(&payment_request_id, EstadoTransaccionPago::Commit).await;
-                self.persistir_commit_replica(&payment_request_id);
+                self.persistir_commit_replica(&payment_request_id, None);
             } else {
                 self.broadcast_decision_recuperacion(&payment_request_id, EstadoTransaccionPago::Abort).await;
                 if let Ok(mut preparados) = self.preparados_replica.lock() {
@@ -329,8 +391,12 @@ impl ProcesadorPagos {
     }
 
     async fn broadcast_decision_recuperacion(&self, payment_request_id: &str, estado_final: EstadoTransaccionPago) {
+        let pago = match self.pagos_procesados.lock() {
+            Ok(pagos) => pagos.iter().find(|p| p.payment_request_id == payment_request_id).cloned(),
+            Err(_) => None,
+        };
         let decision = match estado_final {
-            EstadoTransaccionPago::Commit => MsgProcesadorAProcesador::CommitPago { payment_request_id: payment_request_id.to_string() },
+            EstadoTransaccionPago::Commit => MsgProcesadorAProcesador::CommitPago { payment_request_id: payment_request_id.to_string(), pago },
             _ => MsgProcesadorAProcesador::AbortPago { payment_request_id: payment_request_id.to_string() },
         };
         for peer in self.peers_vivos() {
@@ -475,6 +541,7 @@ mod tests {
         let resp = nodo.manejar_mensaje_procesador_a_procesador(MsgProcesadorAProcesador::PrepararPago {
             payment_request_id: "pr-rep-1".to_string(),
             pago: cobrar_msg("pr-rep-1", 100.0),
+            lider_id: 1,
         });
 
         match resp {
@@ -496,6 +563,7 @@ mod tests {
         let resp = nodo.manejar_mensaje_procesador_a_procesador(MsgProcesadorAProcesador::PrepararPago {
             payment_request_id: "pr-rep-2".to_string(),
             pago: cobrar_msg("pr-rep-2", 100.0),
+            lider_id: 1,
         });
 
         match resp {
@@ -517,10 +585,12 @@ mod tests {
         let _ = nodo.manejar_mensaje_procesador_a_procesador(MsgProcesadorAProcesador::PrepararPago {
             payment_request_id: "pr-rep-3".to_string(),
             pago: cobrar_msg("pr-rep-3", 100.0),
+            lider_id: 1,
         });
 
         let resp = nodo.manejar_mensaje_procesador_a_procesador(MsgProcesadorAProcesador::CommitPago {
             payment_request_id: "pr-rep-3".to_string(),
+            pago: None,
         });
 
         match resp {
@@ -543,13 +613,16 @@ mod tests {
         let _ = nodo.manejar_mensaje_procesador_a_procesador(MsgProcesadorAProcesador::PrepararPago {
             payment_request_id: "pr-rep-4".to_string(),
             pago: cobrar_msg("pr-rep-4", 100.0),
+            lider_id: 1,
         });
 
         let r1 = nodo.manejar_mensaje_procesador_a_procesador(MsgProcesadorAProcesador::CommitPago {
             payment_request_id: "pr-rep-4".to_string(),
+            pago: None,
         });
         let r2 = nodo.manejar_mensaje_procesador_a_procesador(MsgProcesadorAProcesador::CommitPago {
             payment_request_id: "pr-rep-4".to_string(),
+            pago: None,
         });
 
         assert!(matches!(r1, Some(MsgProcesadorAProcesador::AckDecisionPago { .. })));
@@ -566,6 +639,7 @@ mod tests {
         let _ = nodo.manejar_mensaje_procesador_a_procesador(MsgProcesadorAProcesador::PrepararPago {
             payment_request_id: "pr-rep-5".to_string(),
             pago: cobrar_msg("pr-rep-5", 100.0),
+            lider_id: 1,
         });
 
         let resp = nodo.manejar_mensaje_procesador_a_procesador(MsgProcesadorAProcesador::AbortPago {
@@ -716,6 +790,7 @@ mod tests {
 
         let resp = nodo.manejar_mensaje_procesador_a_procesador(MsgProcesadorAProcesador::CommitPago {
             payment_request_id: "pr-commit-1".to_string(),
+            pago: None,
         });
 
         assert!(matches!(resp, Some(MsgProcesadorAProcesador::AckDecisionPago { .. })));
@@ -724,6 +799,7 @@ mod tests {
 
         let resp2 = nodo.manejar_mensaje_procesador_a_procesador(MsgProcesadorAProcesador::CommitPago {
             payment_request_id: "pr-commit-1".to_string(),
+            pago: None,
         });
         assert!(matches!(resp2, Some(MsgProcesadorAProcesador::AckDecisionPago { .. })));
         assert_eq!(nodo.pagos_procesados.lock().unwrap().len(), 1);

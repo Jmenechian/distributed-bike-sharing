@@ -622,7 +622,7 @@ enum RolActual {
 
 El nodo usa tres canales: `public_listener` (TCP) recibe los pedidos de pago de las Sedes, `bus_2pc` (TCP) transporta el commit de dos fases entre procesadores y `socket` (UDP) lleva los mensajes de Bully (heartbeats y elección). `peers` son los demás nodos conocidos y `liveness` registra cuáles están vivos según sus heartbeats.
 
-`rol_actual` arranca según la config y muta a `Lider`, `Candidato` o `Replica { lider_id }` a medida que Bully resuelve la elección. `recibio_ok` recuerda si el nodo recibió un `Ok` durante una elección en curso y `tiempos` agrupa los timeouts configurables:
+`rol_actual` arranca como `Candidato`: al levantar (o al volver de una caída) cada nodo corre una elección Bully en vez de confiar en el rol de su config, así un ex líder que revive no se proclama líder si hay nodos con id mayor vivos. Después muta a `Lider`, `Candidato` o `Replica { lider_id }` a medida que Bully resuelve la elección. `recibio_ok` recuerda si el nodo recibió un `Ok` durante una elección en curso y `tiempos` agrupa los timeouts configurables:
 
 ```rs
 pub struct Tiempos {

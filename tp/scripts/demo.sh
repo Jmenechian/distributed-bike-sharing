@@ -67,12 +67,13 @@ show_log() {  # show_log <file> <regex>
 rm -f "$ROOT"/estado_sede_*.json "$ROOT"/estado_procesador_*.json "$ROOT"/estado_cliente_*.json
 rm -rf "$ROOT/logs"
 
-step "Starting the payment cluster (node 1 is leader, 2-4 are replicas)"
+step "Starting the payment cluster: 4 nodes, the highest id wins the Bully election"
 start procesador_pagos procesador_pagos/lider.json proc1
 start procesador_pagos procesador_pagos/replica.json proc2
 start procesador_pagos procesador_pagos/replica3.json proc3
 start procesador_pagos procesador_pagos/replica4.json proc4
-sleep 4
+sleep 5
+show_log "$ROOT/logs/procesador4.log" "Gane la eleccion"
 
 step "Starting two stations; they find each other through UDP heartbeats"
 start sede sede/sede1.json station1
@@ -94,12 +95,12 @@ echo "  station 2 validated the rental token on its own, then told station 1:"
 show_log "$ROOT/logs/sede2.log" "notificar devolucion"
 show_log "$ROOT/logs/sede1.log" "notificaci.{1,2}n de devoluci"
 
-step "3. Kill the payment leader (node 1)"
-stop proc1
+step "3. Kill the payment leader (node 4)"
+stop proc4
 echo "  waiting ~25s for the replicas to notice and run a Bully election..."
 sleep 25
-show_log "$ROOT/logs/procesador4.log" "Gane la eleccion"
-show_log "$ROOT/logs/procesador2.log" "nuevo lider es"
+show_log "$ROOT/logs/procesador3.log" "Gane la eleccion" | tail -1
+show_log "$ROOT/logs/procesador2.log" "nuevo lider es 3"
 
 step "4. Rent again; the payment now goes through the new leader"
 send client "conectar_sede 2"
