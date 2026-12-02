@@ -1,0 +1,223 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bike Sharing Cluster</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --panel: #ffffff; --ink: #1b1f24; --muted: #66707c; --line: #e3e6ea;
+    --bike: #2f9e6b; --reserved: #d99a1e; --empty: #dfe3e8; --danger: #d4473f; --leader: #3a64d8;
+    --chip: #eef1f5;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #111418; --panel: #1a1e24; --ink: #e8ebef; --muted: #98a2ae; --line: #2a3038;
+      --bike: #3fbf86; --reserved: #e7ad3a; --empty: #2c333c; --danger: #ef6a62; --leader: #6f8ff0;
+      --chip: #242a32;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink);
+         font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  header { display: flex; align-items: baseline; gap: 16px; flex-wrap: wrap;
+           padding: 20px 24px 8px; }
+  h1 { font-size: 20px; margin: 0; letter-spacing: -0.01em; }
+  h2 { font-size: 13px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted);
+       margin: 0 0 10px; font-weight: 600; }
+  .status { color: var(--muted); font-size: 13px; }
+  .status .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%;
+                 background: var(--bike); margin-right: 6px; vertical-align: 1px; }
+  .status.stale .dot { background: var(--danger); }
+  main { display: grid; grid-template-columns: minmax(0, 1fr) 320px; gap: 20px; padding: 12px 24px 32px; }
+  @media (max-width: 900px) { main { grid-template-columns: minmax(0, 1fr); padding: 12px 16px 24px; }
+                              header { padding: 16px 16px 4px; } }
+  section { margin-bottom: 22px; }
+  .grid { display: grid; gap: 12px; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); }
+  .grid.stations { grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px; }
+  .card.down { opacity: 0.55; border-style: dashed; }
+  .card.leader { border-color: var(--leader); box-shadow: inset 0 0 0 1px var(--leader); }
+  .row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .title { font-weight: 600; font-size: 15px; }
+  .badge { font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 999px; background: var(--chip);
+           color: var(--muted); white-space: nowrap; }
+  .badge.leader { background: var(--leader); color: #fff; }
+  .badge.down, .badge.offline { background: var(--danger); color: #fff; }
+  .badge.candidate { background: var(--reserved); color: #fff; }
+  .stats { display: grid; grid-template-columns: 1fr 1fr; gap: 6px 12px; margin-top: 10px; }
+  .stat .k { color: var(--muted); font-size: 12px; }
+  .stat .v { font-variant-numeric: tabular-nums; font-weight: 600; }
+  .slots { display: grid; grid-template-columns: repeat(10, 1fr); gap: 4px; margin: 12px 0 10px; }
+  .slot { aspect-ratio: 1; border-radius: 3px; background: var(--empty); }
+  .slot.Disponible { background: var(--bike); }
+  .slot.Reservado { background: var(--reserved); }
+  .legend { display: flex; gap: 12px; color: var(--muted); font-size: 12px; flex-wrap: wrap; }
+  .legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 4px; vertical-align: -1px; }
+  .list { margin: 8px 0 0; padding: 0; list-style: none; font-size: 12px; }
+  .list li { display: flex; justify-content: space-between; gap: 8px; padding: 3px 0; border-top: 1px solid var(--line); }
+  .list .muted, .muted { color: var(--muted); }
+  .theft { color: var(--danger); font-weight: 600; }
+  .sync { font-size: 13px; margin: -4px 0 10px; color: var(--muted); }
+  .sync.bad { color: var(--danger); }
+  .feed { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 6px 14px;
+          max-height: 70vh; overflow: auto; }
+  .feed .ev { padding: 7px 0; border-top: 1px solid var(--line); font-size: 13px; }
+  .feed .ev:first-child { border-top: 0; }
+  .feed time { color: var(--muted); font-variant-numeric: tabular-nums; margin-right: 8px; font-size: 12px; }
+  .empty { color: var(--muted); font-size: 13px; padding: 10px 0; }
+  code { font-size: 12px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Bike sharing cluster</h1>
+  <span id="status" class="status"><span class="dot"></span>connecting…</span>
+</header>
+<main>
+  <div>
+    <section>
+      <h2>Payment processors</h2>
+      <div id="sync" class="sync"></div>
+      <div id="procs" class="grid"></div>
+    </section>
+    <section>
+      <h2>Stations</h2>
+      <div class="legend" style="margin-bottom:10px">
+        <span><i style="background:var(--bike)"></i>bike</span>
+        <span><i style="background:var(--reserved)"></i>reserved</span>
+        <span><i style="background:var(--empty)"></i>empty slot</span>
+      </div>
+      <div id="stations" class="grid stations"></div>
+    </section>
+  </div>
+  <aside>
+    <h2>Events</h2>
+    <div id="feed" class="feed"><div class="empty">Waiting for changes…</div></div>
+  </aside>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const short = (id) => String(id).slice(0, 8);
+const ROLE = { Lider: "leader", Replica: "replica", Candidato: "candidate" };
+const TYPE = { PreAutorizacion: "deposit hold", CobroFinal: "ride charge", ReembolsoPenalizacion: "refund" };
+
+let prev = null;
+const events = [];
+
+function addEvent(text) {
+  events.unshift({ t: new Date(), text });
+  events.length = Math.min(events.length, 80);
+  $("feed").innerHTML = events.map((e) =>
+    `<div class="ev"><time>${e.t.toLocaleTimeString()}</time>${e.text}</div>`).join("");
+}
+
+function diff(cur) {
+  if (!prev) return;
+  const procBefore = Object.fromEntries(prev.procesadores.map((p) => [p.procesador_id, p]));
+  for (const p of cur.procesadores) {
+    const b = procBefore[p.procesador_id];
+    if (!b) continue;
+    if (!b.caido && p.caido) addEvent(`Processor <b>${p.procesador_id}</b> went down`);
+    if (b.caido && !p.caido) addEvent(`Processor <b>${p.procesador_id}</b> is back`);
+    if (!p.caido && p.rol === "Lider" && b.rol !== "Lider") addEvent(`Processor <b>${p.procesador_id}</b> won the election and leads payments`);
+  }
+  const stBefore = Object.fromEntries(prev.sedes.map((s) => [s.sede_id, s]));
+  const stNow = Object.fromEntries(cur.sedes.map((s) => [s.sede_id, s]));
+  for (const id of new Set([...Object.keys(stBefore), ...Object.keys(stNow)])) {
+    const b = stBefore[id], s = stNow[id];
+    if (b && !s) { addEvent(`Station <b>${id}</b> went down`); continue; }
+    if (!b && s) { addEvent(`Station <b>${id}</b> is up`); continue; }
+    if (b.online && !s.online) addEvent(`Station <b>${id}</b> went offline, queueing locally`);
+    if (!b.online && s.online) addEvent(`Station <b>${id}</b> is back online`);
+    const before = new Set(b.alquileres_activos.map((a) => a.alquiler_id));
+    for (const a of s.alquileres_activos) {
+      if (!before.has(a.alquiler_id)) addEvent(`Bike <b>${esc(a.bici_id)}</b> rented at station ${id} by client ${esc(a.cliente_id)}`);
+      const old = b.alquileres_activos.find((x) => x.alquiler_id === a.alquiler_id);
+      if (old && old.estado !== "RoboConfirmado" && a.estado === "RoboConfirmado")
+        addEvent(`<span class="theft">Bike ${esc(a.bici_id)} reported stolen</span>, deposit captured`);
+    }
+    if (s.notificaciones_pendientes.length > b.notificaciones_pendientes.length)
+      addEvent(`Station <b>${id}</b> queued a return notification it couldn't deliver`);
+    if (s.notificaciones_pendientes.length < b.notificaciones_pendientes.length)
+      addEvent(`Station <b>${id}</b> delivered its queued return notifications`);
+  }
+  const leader = cur.procesadores.find((p) => p.rol === "Lider" && !p.caido);
+  const leaderBefore = prev.procesadores.find((p) => p.procesador_id === leader?.procesador_id);
+  if (leader && leaderBefore && !leaderBefore.caido && leader.pagos > leaderBefore.pagos) {
+    const n = leader.pagos - leaderBefore.pagos;
+    const last = leader.ultimos_pagos[0];
+    addEvent(n === 1 && last
+      ? `Payment committed by 2PC: ${TYPE[last.tipo] || last.tipo} $${last.monto} for client ${esc(last.cliente_id)}`
+      : `${n} payments committed by 2PC`);
+  }
+}
+
+function renderProcs(procs) {
+  const live = procs.filter((p) => !p.caido);
+  const counts = new Set(live.map((p) => p.pagos));
+  const sync = $("sync");
+  if (live.length === 0) { sync.textContent = "No processor reachable."; sync.className = "sync bad"; }
+  else if (counts.size === 1) { sync.textContent = `Ledgers in sync on ${live.length} live node${live.length > 1 ? "s" : ""} (${[...counts][0]} payments each).`; sync.className = "sync"; }
+  else { sync.textContent = `Ledgers differ between live nodes (${live.map((p) => `${p.procesador_id}: ${p.pagos}`).join(", ")}). Replicas catch up when they rejoin.`; sync.className = "sync bad"; }
+
+  $("procs").innerHTML = procs.map((p) => {
+    if (p.caido) return `<div class="card down"><div class="row"><span class="title">Processor ${p.procesador_id}</span><span class="badge down">down</span></div><div class="muted" style="margin-top:10px">Not responding</div></div>`;
+    const role = ROLE[p.rol] || p.rol;
+    return `<div class="card ${p.rol === "Lider" ? "leader" : ""}">
+      <div class="row"><span class="title">Processor ${p.procesador_id}</span><span class="badge ${role}">${role}</span></div>
+      <div class="stats">
+        <div class="stat"><div class="k">ledger</div><div class="v">${p.pagos}</div></div>
+        <div class="stat"><div class="k">follows</div><div class="v">${p.lider ?? "—"}</div></div>
+        <div class="stat"><div class="k">2PC in flight</div><div class="v">${p.transacciones_en_curso}</div></div>
+        <div class="stat"><div class="k">prepared</div><div class="v">${p.preparados}</div></div>
+      </div></div>`;
+  }).join("");
+}
+
+function renderStations(sedes) {
+  if (sedes.length === 0) { $("stations").innerHTML = `<div class="empty">No station reachable. Start some with <code>cargo run --bin sede src/bin/sede/sede1.json</code>.</div>`; return; }
+  $("stations").innerHTML = sedes.sort((a, b) => a.sede_id - b.sede_id).map((s) => {
+    const bikes = s.slots.filter((x) => x.estado === "Disponible").length;
+    const reserved = s.slots.filter((x) => x.estado === "Reservado").length;
+    const open = s.alquileres_activos.filter((a) => a.estado !== "Cerrado");
+    const rentals = open.length === 0 ? `<li class="muted">No open rentals</li>` : open.slice(0, 6).map((a) =>
+      `<li><span>bike ${esc(a.bici_id)} · client ${esc(a.cliente_id)}</span><span class="${a.estado === "RoboConfirmado" ? "theft" : "muted"}">${a.estado === "RoboConfirmado" ? "stolen" : a.estado === "RoboRevertido" ? "theft reverted" : "riding"}</span></li>`).join("")
+      + (open.length > 6 ? `<li class="muted">+${open.length - 6} more</li>` : "");
+    const peers = s.sedes_conocidas.map((p) => `${p.sede_id}${p.conectada ? "" : " (down)"}`).join(", ") || "none yet";
+    return `<div class="card">
+      <div class="row"><span class="title">Station ${s.sede_id}</span><span class="badge ${s.online ? "" : "offline"}">${s.online ? "online" : "offline"}</span></div>
+      <div class="slots">${s.slots.map((x, i) => `<div class="slot ${x.estado}" title="slot ${i + 1}${x.bici_id ? `: bike ${esc(x.bici_id)}` : ""}"></div>`).join("")}</div>
+      <div class="stats">
+        <div class="stat"><div class="k">bikes docked</div><div class="v">${bikes}${reserved ? ` <span class="muted">+${reserved} reserved</span>` : ""}</div></div>
+        <div class="stat"><div class="k">open rentals</div><div class="v">${open.length}</div></div>
+        <div class="stat"><div class="k">queued notifications</div><div class="v">${s.notificaciones_pendientes.length}</div></div>
+        <div class="stat"><div class="k">queued payments</div><div class="v">${s.pagos_pendientes}</div></div>
+      </div>
+      <ul class="list">${rentals}</ul>
+      <div class="muted" style="font-size:12px;margin-top:8px">Peers: ${esc(peers)}</div>
+    </div>`;
+  }).join("");
+}
+
+async function tick() {
+  try {
+    const res = await fetch("/api/estado", { cache: "no-store" });
+    const cur = await res.json();
+    diff(cur);
+    renderProcs(cur.procesadores);
+    renderStations(cur.sedes);
+    prev = cur;
+    $("status").className = "status";
+    $("status").innerHTML = `<span class="dot"></span>live · updated ${new Date().toLocaleTimeString()}`;
+  } catch (e) {
+    $("status").className = "status stale";
+    $("status").innerHTML = `<span class="dot"></span>dashboard server not reachable`;
+  }
+}
+tick();
+setInterval(tick, 1000);
+</script>
+</body>
+</html>
