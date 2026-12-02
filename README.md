@@ -151,7 +151,7 @@ Every payment carries a `payment_request_id`, so a station can safely retry the 
 
 ```bash
 cd tp
-cargo test                          # 153 unit and integration tests
+cargo test                          # 154 unit and integration tests
 cargo clippy --all-targets -- -D warnings
 ```
 
