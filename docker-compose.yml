@@ -2,3 +2,7 @@ services:
   demo:
     build: .
     tty: true
+    ports:
+      - "8000:8000"
+    environment:
+      DEMO_KEEP: "1"
