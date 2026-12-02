@@ -32,6 +32,20 @@ scripts/demo.sh
 
 To drive the system by hand, see [Running it manually](#running-it-manually).
 
+### Live dashboard
+
+![Dashboard during a chaos run: the payment leader just died and station 2 is offline](docs/dashboard.png)
+
+The Docker demo also serves a live dashboard at http://localhost:8000. It shows every payment processor with its role and ledger size, each station's slots and open rentals, queued notifications and payments, and a feed of what just happened: elections, nodes going down, rentals, thefts, and 2PC commits. It's most fun next to the chaos test:
+
+```bash
+cd tp && cargo build
+target/debug/dashboard &            # http://localhost:8000
+python3 scripts/chaos.py
+```
+
+Each station and processor serves its own state as JSON on a small read-only HTTP endpoint (stations on port `1008<id>`, processors on their public port + 1000), and the `dashboard` binary polls them all once a second.
+
 ## Architecture
 
 ```mermaid
@@ -63,6 +77,7 @@ flowchart LR
 | `cliente` | The user's app (CLI). Keeps its active rental receipt and known stations on disk. | Stations over TCP |
 | `sede` | A station. Owns a set of slots, each one an Actix actor, and runs the rental and return flows. | Clients and other stations over TCP, heartbeats over UDP, payment leader over TCP |
 | `procesador_pagos` | A payment processor node. Only the leader accepts payments; replicas vote in 2PC. | Stations over TCP, other processors over TCP (2PC) and UDP (Bully) |
+| `dashboard` | Web page with the live state of the whole cluster. | Every node's status endpoint over HTTP |
 
 All messages are newline-delimited JSON. Actix actor addresses never cross a process boundary: inside a station the slots are actors, and between processes everything goes over sockets.
 
@@ -211,6 +226,7 @@ tp/
 │   ├── bin/cliente/            client app
 │   ├── bin/sede/               station app: rentals, returns, payments, peer network, snapshots
 │   ├── bin/procesador_pagos/   payment processor: Bully, 2PC, ledger
+│   ├── bin/dashboard/          live web dashboard
 │   ├── messages/               wire messages between each pair of apps
 │   ├── slot.rs                 slot actor and its state machine
 │   └── token.rs                rental token encryption and validation
