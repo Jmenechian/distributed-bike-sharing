@@ -15,3 +15,6 @@
 # Logs
 logs/
 *.log
+
+# Runtime snapshots
+estado_*.json
