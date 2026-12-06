@@ -6,7 +6,9 @@ use std::io::Write;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use matenmutex::messages::sede_procesador::MsgSedeAProcesadorPagos;
+use matenmutex::log;
 use matenmutex::types::{PagoProcesado, TipoOperacionPago, TransaccionPago2PC};
+use matenmutex::utils::estado_http;
 use matenmutex::utils::tiempos::{Tiempos, TiemposBuilder};
 use serde::Deserialize;
 use tokio::io::{AsyncBufReadExt, BufReader as TokioBufReader};
@@ -126,8 +128,52 @@ impl ProcesadorPagos {
         tokio::spawn(self.clone().accept_loop_sedes());
         tokio::spawn(self.clone().accept_loop_2pc());
         tokio::spawn(self.clone().cli_loop());
+        self.clone().abrir_endpoint_estado().await;
         Self::eleccion_inicial(&self);
         self.recv_loop().await
+    }
+
+    async fn abrir_endpoint_estado(self: Arc<Self>) {
+        let Ok(publica) = self.public_listener.local_addr() else { return };
+        let addr = SocketAddr::new(publica.ip(), estado_http::puerto_estado_procesador(publica.port()));
+        match TcpListener::bind(addr).await {
+            Ok(listener) => {
+                tokio::spawn(estado_http::servir(listener, move || {
+                    let nodo = self.clone();
+                    async move { nodo.estado_json() }
+                }));
+            }
+            Err(e) => log!("[{}]: no se pudo abrir el endpoint de estado: {}", self.etiqueta(), e),
+        }
+    }
+
+    /// Estado del nodo para el dashboard.
+    fn estado_json(&self) -> String {
+        let (rol, lider) = match self.rol() {
+            Some(RolActual::Lider) => ("Lider", Some(self.procesador_id)),
+            Some(RolActual::Replica { lider_id }) => ("Replica", Some(lider_id)),
+            Some(RolActual::Candidato) => ("Candidato", None),
+            None => ("Desconocido", None),
+        };
+        let vivos: Vec<u32> = self.peers_vivos().iter().map(id_de_addr).collect();
+        let pagos = self.pagos_procesados.lock().map(|p| p.clone()).unwrap_or_default();
+        let ultimos: Vec<_> = pagos.iter().rev().take(8).map(|p| serde_json::json!({
+            "payment_request_id": p.payment_request_id,
+            "tipo": format!("{:?}", p.tipo),
+            "estado": format!("{:?}", p.estado),
+            "monto": p.monto,
+            "cliente_id": p.cliente_id,
+        })).collect();
+        serde_json::json!({
+            "procesador_id": self.procesador_id,
+            "rol": rol,
+            "lider": lider,
+            "peers_vivos": vivos,
+            "pagos": pagos.len(),
+            "ultimos_pagos": ultimos,
+            "transacciones_en_curso": self.transacciones_en_curso.lock().map(|t| t.len()).unwrap_or(0),
+            "preparados": self.preparados_replica.lock().map(|p| p.len()).unwrap_or(0),
+        }).to_string()
     }
 
     async fn cli_loop(self: Arc<Self>) {

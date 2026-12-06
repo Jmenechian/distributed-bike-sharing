@@ -9,6 +9,7 @@ use matenmutex::messages::sede_sede::{
 use matenmutex::slot::{self, ActualizarSlots, Slot};
 use matenmutex::token::{self, SECRET_LEN};
 use matenmutex::types::{timestamp_actual, BiciAlquilada, PagoPendiente};
+use matenmutex::utils::estado_http;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::env;
@@ -23,6 +24,7 @@ use tokio::time::sleep;
 
 mod alquileres;
 mod devoluciones;
+mod estado;
 mod pagos;
 mod persistencia;
 mod red_sedes;
@@ -221,6 +223,17 @@ async fn main() {
     let sede_sede_addr = format!("127.0.0.1:888{}", n);
     let sede_sede_listener = TcpListener::bind(&sede_sede_addr).await.unwrap();
     
+    match TcpListener::bind(("127.0.0.1", estado_http::puerto_estado_sede(sede_id))).await {
+        Ok(listener) => {
+            let sede_estado = sede.clone();
+            tokio::spawn(estado_http::servir(listener, move || {
+                let sede = sede_estado.clone();
+                async move { sede.send(estado::GetEstadoDashboard).await.unwrap_or_default() }
+            }));
+        }
+        Err(e) => log!("[sede] no se pudo abrir el endpoint de estado: {e}"),
+    }
+
     tokio::spawn(loop_cli(sede.clone(), sede_id, offline.clone(), despertar.clone()));
     tokio::spawn(loop_sedes(sede.clone(), sede_sede_listener, offline, despertar));
 

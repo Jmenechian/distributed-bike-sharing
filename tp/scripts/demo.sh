@@ -67,6 +67,13 @@ show_log() {  # show_log <file> <regex>
 rm -f "$ROOT"/estado_sede_*.json "$ROOT"/estado_procesador_*.json "$ROOT"/estado_cliente_*.json
 rm -rf "$ROOT/logs"
 
+if [[ -x "$BIN/dashboard" ]]; then
+    "$BIN/dashboard" "${DASHBOARD_ADDR:-127.0.0.1:8000}" > "$LOGDIR/dashboard.out" 2>&1 &
+    PIDS[dashboard]=$!
+    echo "${BOLD}Live dashboard: http://localhost:8000${RESET} (open it now to watch the demo)"
+    [[ "${DEMO_KEEP:-0}" == "1" ]] && sleep 10
+fi
+
 step "Starting the payment cluster: 4 nodes, the highest id wins the Bully election"
 start procesador_pagos procesador_pagos/lider.json proc1
 start procesador_pagos procesador_pagos/replica.json proc2
@@ -109,3 +116,7 @@ send client "ver_dinero"
 
 echo
 echo "${BOLD}Done.${RESET} Full process output is in $LOGDIR, node logs in $ROOT/logs."
+if [[ "${DEMO_KEEP:-0}" == "1" ]]; then
+    echo "The cluster keeps running so you can explore the dashboard at http://localhost:8000. Ctrl-C to stop."
+    while true; do sleep 3600; done
+fi
