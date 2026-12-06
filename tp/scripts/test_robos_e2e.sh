@@ -162,7 +162,7 @@ e1() {
     enviar cli "ver_dinero"
     esperar 2
     assert_grep "${OUT[cli]}" "DevolucionOk|Devolucion exitosa|Dinero actual" "el cliente devolvió la bici"
-    assert_grep "$ROOT/logs/sede1.log" "Dep.sito .* reintegrado" "sede1 reintegró el depósito (\$150)"
+    assert_grep "$ROOT/logs/sede1.log" "Dep.{1,2}sito .* reintegrado" "sede1 reintegró el depósito (\$150)"
     assert_no_grep "${OUT[sede1]}" "Bici robada" "no se marcó robo en una devolución normal"
     teardown_cluster
 }
