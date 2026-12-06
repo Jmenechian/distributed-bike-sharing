@@ -78,6 +78,31 @@ pub(crate) fn reconciliar_y_detectar(
     cambios
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum AccionHeartbeat {
+    Ignorar,
+    Adoptar,
+    Pelear,
+}
+
+/// Que hacer al recibir el heartbeat de un nodo que dice ser lider.
+pub(crate) fn decidir_ante_heartbeat_de_lider(
+    rol: RolActual,
+    mi_id: u32,
+    lider_emisor: u32,
+    lider_caido: impl Fn(u32) -> bool,
+) -> AccionHeartbeat {
+    match rol {
+        RolActual::Candidato => AccionHeartbeat::Ignorar,
+        RolActual::Lider if lider_emisor > mi_id => AccionHeartbeat::Adoptar,
+        RolActual::Lider => AccionHeartbeat::Ignorar,
+        RolActual::Replica { .. } if lider_emisor < mi_id => AccionHeartbeat::Pelear,
+        RolActual::Replica { lider_id } if lider_emisor == lider_id => AccionHeartbeat::Ignorar,
+        RolActual::Replica { lider_id } if lider_emisor > lider_id || lider_caido(lider_id) => AccionHeartbeat::Adoptar,
+        RolActual::Replica { .. } => AccionHeartbeat::Ignorar,
+    }
+}
+
 impl ProcesadorPagos {
     pub(crate) fn etiqueta(&self) -> String {
         formato_etiqueta(&self.rol_actual, self.procesador_id)
@@ -100,24 +125,43 @@ impl ProcesadorPagos {
         }
     }
 
-    fn reconciliar_con_lider_por_heartbeat(&self, lider_emisor: u32) {
-        let mut rol = match self.rol_actual.lock() {
-            Ok(rol) => rol,
-            Err(e) => {
-                log!("[NODO {}]: Mutex de rol_actual envenenado: {}", self.procesador_id, e);
-                return;
+    /// Un lider manda heartbeats a todos. Si el emisor tiene id mayor que el
+    /// lider que conozco (o mi lider esta caido), lo adopto. Si tiene id menor
+    /// que el mio, Bully dice que tengo que pelear la eleccion.
+    fn reconciliar_con_lider_por_heartbeat(nodo: &Arc<Self>, lider_emisor: u32) {
+        let mi_lider_caido = |lider_id: u32| !nodo.esta_vivo(addr_de_id(lider_id, nodo.ip));
+        let rol = match nodo.rol() {
+            Some(rol) => rol,
+            None => return,
+        };
+        let accion = decidir_ante_heartbeat_de_lider(rol, nodo.procesador_id, lider_emisor, mi_lider_caido);
+        match accion {
+            AccionHeartbeat::Ignorar => {}
+            AccionHeartbeat::Adoptar => {
+                nodo.set_rol(RolActual::Replica { lider_id: lider_emisor });
+                log!("[NODO {}]: heartbeat del lider {}: lo adopto como mi lider", nodo.procesador_id, lider_emisor);
+                tokio::spawn(nodo.clone().sincronizar_con(addr_de_id(lider_emisor, nodo.ip)));
             }
-        };
-        let debe_ser_replica = match *rol {
-            RolActual::Lider => lider_emisor > self.procesador_id,
-            RolActual::Replica { lider_id } => lider_emisor > lider_id,
-            RolActual::Candidato => false,
-        };
-        if debe_ser_replica {
-            *rol = RolActual::Replica { lider_id: lider_emisor };
-            drop(rol);
-            log!("[NODO {}]: heartbeat de lider {} con id mayor: me subordino como REPLICA", self.procesador_id, lider_emisor);
+            AccionHeartbeat::Pelear => {
+                log!("[NODO {}]: el lider {} tiene id menor al mio: inicio una eleccion", nodo.procesador_id, lider_emisor);
+                Self::lanzar_eleccion(nodo);
+            }
         }
+    }
+
+    pub(crate) fn esta_vivo(&self, addr: SocketAddr) -> bool {
+        match self.liveness.lock() {
+            Ok(mapa) => mapa.get(&addr).is_none_or(|info| info.estado == EstadoNodo::Vivo),
+            Err(_) => true,
+        }
+    }
+
+    /// Al arrancar (o al volver de una caida) un nodo no confia en el rol de su
+    /// config: corre una eleccion, como pide Bully para un nodo que se recupera.
+    pub(crate) fn eleccion_inicial(nodo: &Arc<Self>) {
+        nodo.set_rol(RolActual::Candidato);
+        log!("[{}]: Arranco: inicio una eleccion (bully)", nodo.etiqueta());
+        tokio::spawn(nodo.clone().correr_eleccion());
     }
 
     fn intentar_pasar_a_candidato(&self) -> bool {
@@ -188,10 +232,13 @@ impl ProcesadorPagos {
                         );
                         Self::handlear_caida(&self, &etiqueta, addr);
                     }
-                    EstadoNodo::Vivo => log!(
-                        "[{}]: Procesador en {} volvio a estar VIVO",
-                        etiqueta, addr
-                    ),
+                    EstadoNodo::Vivo => {
+                        log!("[{}]: Procesador en {} volvio a estar VIVO", etiqueta, addr);
+                        if matches!(self.rol(), Some(RolActual::Lider)) {
+                            // Pudo haberse perdido commits mientras estaba caido.
+                            tokio::spawn(self.clone().sincronizar_con(addr));
+                        }
+                    }
                 }
             }
         }
@@ -280,7 +327,7 @@ impl ProcesadorPagos {
         match msg {
             MsgProcesador::Heartbeat { procesador_id: emisor_id, es_lider } => {
                 if es_lider {
-                    nodo.reconciliar_con_lider_por_heartbeat(emisor_id);
+                    Self::reconciliar_con_lider_por_heartbeat(nodo, emisor_id);
                 }
                 nodo.enviar_heartbeat_ack(from).await;
             }
@@ -298,9 +345,31 @@ impl ProcesadorPagos {
                 nodo.set_recibio_ok(true);
             }
             MsgProcesador::Coordinador { lider_id } => {
-                log!("[{}]: Coordinador: el nuevo lider es {} ({})", etiqueta, lider_id, from);
-                nodo.set_rol(RolActual::Replica { lider_id });
+                Self::handlear_coordinador(nodo, &etiqueta, from, lider_id).await;
             }
+        }
+    }
+
+    /// Un nodo con id menor al mio no puede ser lider: en vez de aceptarlo,
+    /// lo "bulleo" (si soy lider le reafirmo que lo soy, si no peleo la eleccion).
+    async fn handlear_coordinador(nodo: &Arc<Self>, etiqueta: &str, from: SocketAddr, lider_id: u32) {
+        if lider_id >= nodo.procesador_id {
+            log!("[{}]: Coordinador: el nuevo lider es {} ({})", etiqueta, lider_id, from);
+            let anterior = nodo.rol();
+            nodo.set_rol(RolActual::Replica { lider_id });
+            if anterior != Some(RolActual::Replica { lider_id }) {
+                tokio::spawn(nodo.clone().sincronizar_con(addr_de_id(lider_id, nodo.ip)));
+            }
+            return;
+        }
+        log!("[{}]: Coordinador de {} ignorado: tengo id mayor", etiqueta, lider_id);
+        match nodo.rol() {
+            Some(RolActual::Lider) => {
+                let coordinador = MsgProcesador::Coordinador { lider_id: nodo.procesador_id };
+                nodo.enviar_a(&[from], &coordinador).await;
+            }
+            Some(RolActual::Replica { .. }) => Self::lanzar_eleccion(nodo),
+            _ => {}
         }
     }
 
@@ -334,6 +403,9 @@ impl ProcesadorPagos {
             self.enviar_a(&mayores, &eleccion).await;
 
             tokio::time::sleep(self.tiempos.espera_ok).await;
+            if !matches!(self.rol(), Some(RolActual::Candidato)) {
+                return;
+            }
             if !self.recibio_ok() {
                 self.proclamarse_lider().await;
                 return;
@@ -352,6 +424,7 @@ impl ProcesadorPagos {
         log!("[{}]: Gane la eleccion: me proclamo LIDER", self.etiqueta());
         let coordinador = MsgProcesador::Coordinador { lider_id: self.procesador_id };
         self.enviar_a(&self.peers, &coordinador).await;
+        self.sincronizar_con_todos().await;
         self.recuperar_transacciones_huerfanas().await;
     }
 
@@ -466,6 +539,67 @@ mod tests {
         reconciliar_y_detectar(&mut mapa, &[addr(2)], ahora, Duration::from_secs(3));
         assert!(!mapa.contains_key(&addr(3)));
         assert!(mapa.contains_key(&addr(2)));
+    }
+
+    #[test]
+    fn test_heartbeat_de_lider_mayor_destrona_al_lider_actual() {
+        let accion = decidir_ante_heartbeat_de_lider(RolActual::Lider, 2, 4, |_| false);
+        assert_eq!(accion, AccionHeartbeat::Adoptar);
+    }
+
+    #[test]
+    fn test_replica_adopta_nuevo_lider_si_el_suyo_esta_caido() {
+        // Replica 2 seguia al 4, que murio; el 3 gano la eleccion pero su Coordinador se perdio.
+        let accion = decidir_ante_heartbeat_de_lider(RolActual::Replica { lider_id: 4 }, 2, 3, |id| id == 4);
+        assert_eq!(accion, AccionHeartbeat::Adoptar);
+    }
+
+    #[test]
+    fn test_replica_no_adopta_lider_menor_si_el_suyo_esta_vivo() {
+        let accion = decidir_ante_heartbeat_de_lider(RolActual::Replica { lider_id: 4 }, 2, 3, |_| false);
+        assert_eq!(accion, AccionHeartbeat::Ignorar);
+    }
+
+    #[test]
+    fn test_replica_con_id_mayor_al_lider_pelea_la_eleccion() {
+        let accion = decidir_ante_heartbeat_de_lider(RolActual::Replica { lider_id: 4 }, 3, 1, |_| false);
+        assert_eq!(accion, AccionHeartbeat::Pelear);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_nodo_que_revive_no_se_cree_lider_por_su_config() {
+        use tokio::time::sleep;
+
+        let n2 = nodo_de_prueba_con_peers(42, &[41, 42, 43], RolActual::Replica { lider_id: 43 }).await;
+        let n3 = nodo_de_prueba_con_peers(43, &[41, 42, 43], RolActual::Lider).await;
+        let _h2 = spawn_loops(&n2);
+        let _h3 = spawn_loops(&n3);
+
+        // El 41 vuelve con un config que dice "Lider", pero hay nodos mayores vivos.
+        let n1 = nodo_de_prueba_con_peers(41, &[41, 42, 43], RolActual::Lider).await;
+        let _h1 = spawn_loops(&n1);
+        ProcesadorPagos::eleccion_inicial(&n1);
+        sleep(Duration::from_secs(4)).await;
+
+        assert_eq!(rol_de(&n1), RolActual::Replica { lider_id: 43 });
+        assert_eq!(rol_de(&n3), RolActual::Lider);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_coordinador_de_un_id_menor_es_rechazado() {
+        use tokio::time::sleep;
+
+        let n1 = nodo_de_prueba_con_peers(51, &[51, 52], RolActual::Replica { lider_id: 52 }).await;
+        let n2 = nodo_de_prueba_con_peers(52, &[51, 52], RolActual::Lider).await;
+        let _h1 = spawn_loops(&n1);
+        let _h2 = spawn_loops(&n2);
+
+        // El 51 se proclama lider por error: el 52 no debe subordinarse.
+        n1.proclamarse_lider().await;
+        sleep(Duration::from_secs(3)).await;
+
+        assert_eq!(rol_de(&n2), RolActual::Lider);
+        assert_eq!(rol_de(&n1), RolActual::Replica { lider_id: 52 });
     }
 
     #[test]

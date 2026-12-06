@@ -8,6 +8,8 @@ pub enum MsgProcesadorAProcesador {
     PrepararPago {
         payment_request_id: String,
         pago: MsgSedeAProcesadorPagos,
+        /// Quien coordina el 2PC. Una replica solo vota commit si es su lider actual.
+        lider_id: u32,
     },
     VotoPago {
         payment_request_id: String,
@@ -16,6 +18,9 @@ pub enum MsgProcesadorAProcesador {
     },
     CommitPago {
         payment_request_id: String,
+        /// El pago tal como lo registro el lider, para que todos guarden el mismo `pago_id`.
+        #[serde(default)]
+        pago: Option<PagoProcesado>,
     },
     AbortPago {
         payment_request_id: String,
@@ -31,6 +36,10 @@ pub enum MsgProcesadorAProcesador {
         payment_request_id: String,
         pago: Option<PagoProcesado>,
     },
+    /// Anti-entropia: cada lado manda su historial y se queda con la union.
+    SincronizarPagos {
+        pagos: Vec<PagoProcesado>,
+    },
 }
 
 impl MsgProcesadorAProcesador {
@@ -38,11 +47,12 @@ impl MsgProcesadorAProcesador {
     /// Variante (campo valor, campo valor).
     pub fn describir(&self) -> String {
         match self {
-            MsgProcesadorAProcesador::PrepararPago { payment_request_id, pago } => {
+            MsgProcesadorAProcesador::PrepararPago { payment_request_id, pago, lider_id } => {
                 format!(
-                    "PrepararPago (payment_request_id {}, pago {})",
+                    "PrepararPago (payment_request_id {}, pago {}, lider_id {})",
                     payment_request_id,
-                    pago.describir()
+                    pago.describir(),
+                    lider_id
                 )
             }
             MsgProcesadorAProcesador::VotoPago { payment_request_id, votante_id, voto } => {
@@ -51,7 +61,7 @@ impl MsgProcesadorAProcesador {
                     payment_request_id, votante_id, voto
                 )
             }
-            MsgProcesadorAProcesador::CommitPago { payment_request_id } => {
+            MsgProcesadorAProcesador::CommitPago { payment_request_id, .. } => {
                 format!("CommitPago (payment_request_id {})", payment_request_id)
             }
             MsgProcesadorAProcesador::AbortPago { payment_request_id } => {
@@ -76,6 +86,9 @@ impl MsgProcesadorAProcesador {
                     payment_request_id, pago_str
                 )
             }
+            MsgProcesadorAProcesador::SincronizarPagos { pagos } => {
+                format!("SincronizarPagos ({} pagos)", pagos.len())
+            }
         }
     }
 }
@@ -96,6 +109,7 @@ mod tests {
         let msg = MsgProcesadorAProcesador::PrepararPago {
             payment_request_id: "pr-1".to_string(),
             pago: pago.clone(),
+            lider_id: 1,
         };
         let json = serde_json::to_string(&msg).unwrap();
         let de: MsgProcesadorAProcesador = serde_json::from_str(&json).unwrap();
@@ -135,6 +149,7 @@ mod tests {
     fn commit_pago_round_trip_y_describir() {
         let msg = MsgProcesadorAProcesador::CommitPago {
             payment_request_id: "pr-3".to_string(),
+            pago: None,
         };
         let json = serde_json::to_string(&msg).unwrap();
         let de: MsgProcesadorAProcesador = serde_json::from_str(&json).unwrap();

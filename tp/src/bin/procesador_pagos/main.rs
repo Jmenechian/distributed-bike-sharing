@@ -126,6 +126,7 @@ impl ProcesadorPagos {
         tokio::spawn(self.clone().accept_loop_sedes());
         tokio::spawn(self.clone().accept_loop_2pc());
         tokio::spawn(self.clone().cli_loop());
+        Self::eleccion_inicial(&self);
         self.recv_loop().await
     }
 
